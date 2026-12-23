@@ -4,6 +4,8 @@ A local MCP server and a small Kiro IDE extension. Together they let any MCP cli
 
 It runs on your Mac, binds to loopback only, and is reached through an HTTPS tunnel with Bearer auth.
 
+Walkthrough video: [Kiro Bridge: Let an AI Assistant Drive Kiro IDE Over MCP (Setup and Live Walkthrough)](https://youtu.be/-IqyaxXlhDo)
+
 ## Why this exists
 
 While working across Grok Bot and Kiro IDE, I kept doing the same thing. I would ask an AI assistant for a plan, copy the prompt, paste it into the Kiro chat panel, wait, then copy the diff or the answer back. That loop was the slowest part of the build. Kiro IDE had no front door for an outside client, so I built one: an MCP server that any assistant can call, and a lightweight extension that hands prompts to Kiro's own chat sessions.
