@@ -1,0 +1,22 @@
+{
+  "name": "kiro-bridge-ide",
+  "displayName": "Kiro Bridge IDE",
+  "description": "Local 127.0.0.1 endpoint that lets kiro-bridge send prompts into Kiro IDE chat sessions.",
+  "publisher": "dhyey",
+  "version": "0.1.0",
+  "main": "./extension.js",
+  "engines": {
+    "vscode": "^1.106.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "kiroBridge.status",
+        "title": "Kiro Bridge: Show Status"
+      }
+    ]
+  }
+}

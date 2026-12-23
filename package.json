@@ -1,0 +1,18 @@
+{
+  "name": "kiro-bridge",
+  "version": "0.1.0",
+  "description": "MCP bridge connecting remote MCP clients to Kiro IDE",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node test/smoke.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  }
+}
