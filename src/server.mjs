@@ -97,19 +97,25 @@ function buildMcpServer() {
     "kiro_send_prompt",
     {
       description:
-        "Send a prompt to Kiro IDE chat. Without sessionId, Kiro starts a new chat session. Returns as soon as Kiro accepts the prompt; use kiro_read_session to follow progress and read the reply.",
+        "Send a prompt to Kiro IDE chat. Decide which chat it belongs in: " +
+        "(1) Follow-up or more work on the same task: omit sessionId and newSession; it continues the active Kiro chat (a chat is created only if none exists yet). " +
+        "(2) The user starts an unrelated task or topic, or asks for a new chat: pass newSession: true to open a brand-new chat. " +
+        "(3) The user points at a specific older chat: pass its sessionId from kiro_list_sessions. " +
+        "Returns the sessionId used as soon as Kiro accepts the prompt; use kiro_read_session to follow progress and read the reply.",
       inputSchema: {
         prompt: z.string().min(1).describe("Prompt text to send to Kiro"),
-        sessionId: z.string().optional().describe("Existing session id from kiro_list_sessions; omit to start a new session"),
+        sessionId: z.string().optional().describe("Target a specific existing chat (id from kiro_list_sessions). Omit for the active chat."),
+        newSession: z.boolean().optional().describe("true = open a brand-new chat (unrelated task, new topic, or the user asked for a new chat). false or omitted = continue the active chat."),
       },
     },
-    async ({ prompt, sessionId }) => {
-      const r = await idePrompt(sessionId ? { prompt, sessionId } : { prompt });
+    async ({ prompt, sessionId, newSession }) => {
+      const r = await idePrompt({ prompt, ...(sessionId ? { sessionId } : {}), ...(newSession ? { newSession: true } : {}) });
       if (r.error) return asError({ accepted: false, error: r.error });
       if (!r.body || r.body.accepted !== true) return asError({ accepted: false, error: "IDE extension did not accept the prompt" });
       return asText({
         accepted: true,
         sessionId: r.body.sessionId,
+        newSession: r.body.newSession === true,
         note: "Prompt submitted to Kiro IDE. Poll kiro_read_session to check progress and read the reply.",
       });
     },

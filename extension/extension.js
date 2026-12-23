@@ -16,6 +16,7 @@ let server = null;
 let out = null;
 let port = 0;
 let lastError = null;
+let activeSessionId = null; // where prompts without a sessionId go, until newSession: true
 
 // Env override (tests) or per-user file ~/.kiro-bridge/ext-token, created once with owner-only perms.
 function loadToken() {
@@ -81,24 +82,84 @@ async function handlePrompt(req, res) {
   if (sessionId !== undefined && (typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 200)) {
     return send(res, 400, { error: "sessionId must be a non-empty string" });
   }
-  if (sessionId === undefined) {
-    try {
-      const created = await vscode.commands.executeCommand("kiroAgent.sessions.create");
-      sessionId = created && created.sessionId;
-    } catch (e) {
-      return send(res, 500, { error: "kiroAgent.sessions.create failed: " + ((e && e.message) || e) });
-    }
-    if (typeof sessionId !== "string" || !sessionId) return send(res, 500, { error: "kiroAgent.sessions.create returned no sessionId" });
+  if (body.newSession !== undefined && typeof body.newSession !== "boolean") return send(res, 400, { error: "newSession must be a boolean" });
+  // One chat per conversation: an explicit sessionId wins, else reuse the active session, else start one.
+  let reused = false;
+  if (sessionId !== undefined) {
+    activeSessionId = sessionId;
+  } else if (body.newSession !== true && activeSessionId) {
+    sessionId = activeSessionId;
+    reused = true;
+  } else {
+    sessionId = await createSession(res);
+    if (!sessionId) return;
   }
   // sendPrompt awaits the whole Kiro turn, which can take minutes. Kick it off and answer 202 now.
-  const target = sessionId;
-  Promise.resolve()
-    .then(() => vscode.commands.executeCommand("kiroAgent.sessions.sendPrompt", target, prompt))
-    .then(() => {
-      if (lastError && lastError.sessionId === target) lastError = null;
-    })
-    .catch((e) => recordError(target, e));
-  return send(res, 202, { ok: true, sessionId: target, accepted: true });
+  deliver(sessionId, prompt, reused);
+  return send(res, 202, { ok: true, sessionId, accepted: true, newSession: sessionId !== body.sessionId && !reused });
+}
+
+async function createSession(res) {
+  let id;
+  try {
+    const created = await vscode.commands.executeCommand("kiroAgent.sessions.create");
+    id = created && created.sessionId;
+  } catch (e) {
+    send(res, 500, { error: "kiroAgent.sessions.create failed: " + ((e && e.message) || e) });
+    return null;
+  }
+  if (typeof id !== "string" || !id) {
+    send(res, 500, { error: "kiroAgent.sessions.create returned no sessionId" });
+    return null;
+  }
+  activeSessionId = id;
+  return id;
+}
+
+// Show the session in the chat panel, then submit the prompt through Kiro's own chat input so the question appears as a
+// normal user message. Falls back to sessions.sendPrompt (same turn, but no visible question bubble) if the chat input is unavailable or the window is not focused.
+// If a reused session is gone, start a new one.
+async function deliver(target, prompt, reused) {
+  const view = (id) => vscode.commands.executeCommand("kiroAgent.viewSession", id).then(undefined, () => {});
+  const submit = async (id) => {
+    await view(id);
+    // Kiro's chat input only submits while its window has focus. Otherwise the text would sit in the box, so send directly.
+    const focused = !vscode.window.state || vscode.window.state.focused !== false;
+    try {
+      if (!focused) throw new Error("Kiro window is not focused");
+      await vscode.commands.executeCommand("kiroAgent.focusChatInput", { prompt, submit: true });
+    } catch (_) {
+      await vscode.commands.executeCommand("kiroAgent.sessions.sendPrompt", id, prompt);
+    }
+  };
+  try {
+    if (reused && !sessionExists(target)) throw new Error("session " + target + " no longer exists");
+    await submit(target);
+    if (lastError && lastError.sessionId === target) lastError = null;
+  } catch (e) {
+    recordError(target, e);
+    if (!reused) return;
+    activeSessionId = null;
+    try {
+      const created = await vscode.commands.executeCommand("kiroAgent.sessions.create");
+      const id = created && created.sessionId;
+      if (typeof id !== "string" || !id) return;
+      activeSessionId = id;
+      await submit(id);
+    } catch (e2) {
+      recordError(null, e2);
+    }
+  }
+}
+
+// Kiro keeps each chat in ~/.kiro/sessions/<workspace-hash>/<sessionId>/.
+function sessionExists(id) {
+  const root = process.env.KIRO_SESSIONS_DIR || path.join(os.homedir(), ".kiro", "sessions");
+  try {
+    return fs.readdirSync(root).some((ws) => fs.existsSync(path.join(root, ws, id)));
+  } catch (_) {
+    return false;
+  }
 }
 
 function activate(context) {

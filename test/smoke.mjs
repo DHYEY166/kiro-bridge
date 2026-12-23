@@ -127,6 +127,8 @@ fs.symlinkSync(outside, path.join(fixtureWs, ".kiro/steering/leak-dir"));
 
 // ---- Mock vscode + the real extension.js ----
 const vscodeCalls = [];
+let created = 0;
+let focusBroken = false;
 let finishTurn; // resolves the pending sendPrompt, standing in for a long Kiro turn
 const commands = new Map();
 const vscodeMock = {
@@ -134,8 +136,13 @@ const vscodeMock = {
     registerCommand: (id, fn) => (commands.set(id, fn), { dispose() {} }),
     executeCommand: (id, ...args) => {
       vscodeCalls.push([id, ...args]);
-      if (id === "kiroAgent.sessions.create") return Promise.resolve({ sessionId: "sess_mock-created" });
-      if (id === "kiroAgent.sessions.sendPrompt") return new Promise((r) => (finishTurn = r));
+      if (id === "kiroAgent.sessions.create") {
+        const sid = ++created === 1 ? "sess_mock-created" : "sess_mock-created-" + created;
+        fs.mkdirSync(path.join(sessionsDir, "hash1", sid), { recursive: true }); // Kiro writes the session folder on create
+        return Promise.resolve({ sessionId: sid });
+      }
+      if (id === "kiroAgent.focusChatInput" && focusBroken) return Promise.reject(new Error("no chat view"));
+      if (id === "kiroAgent.focusChatInput" || id === "kiroAgent.sessions.sendPrompt") return new Promise((r) => (finishTurn = r));
       return Promise.reject(new Error("unexpected command " + id));
     },
   },
@@ -150,6 +157,7 @@ const origLoad = Module._load;
 Module._load = function (request, ...rest) {
   return request === "vscode" ? vscodeMock : origLoad.call(this, request, ...rest);
 };
+process.env.KIRO_SESSIONS_DIR = sessionsDir;
 process.env.KIRO_BRIDGE_EXT_PORT = String(extPort);
 process.env.KIRO_BRIDGE_EXT_TOKEN = extToken;
 const extension = require(path.join(root, "extension", "extension.js"));
@@ -262,18 +270,55 @@ try {
   check("S2.11 kiro_send_prompt existing session -> accepted, no wait on turn",
     r.body.result?.isError !== true && sent.accepted === true && sent.sessionId === newest && ms < 3000 && typeof finishTurn === "function",
     "ms=" + ms + " " + JSON.stringify(sent));
-  check("S2.12 extension called sendPrompt(sessionId, prompt) only",
-    JSON.stringify(vscodeCalls) === JSON.stringify([["kiroAgent.sessions.sendPrompt", newest, "Add a health check endpoint"]]), JSON.stringify(vscodeCalls));
+  check("S2.12 extension showed the session (viewSession) then submitted the prompt through Kiro's chat input",
+    JSON.stringify(vscodeCalls) === JSON.stringify([["kiroAgent.viewSession", newest], ["kiroAgent.focusChatInput", { prompt: "Add a health check endpoint", submit: true }]]), JSON.stringify(vscodeCalls));
   finishTurn();
 
-  vscodeCalls.length = 0;
-  r = await call("kiro_send_prompt", { prompt: "Start something new" });
-  const sent2 = toolJson(r);
-  check("S2.13 kiro_send_prompt without sessionId -> creates session",
-    sent2.accepted === true && sent2.sessionId === "sess_mock-created" &&
-      JSON.stringify(vscodeCalls) === JSON.stringify([["kiroAgent.sessions.create"], ["kiroAgent.sessions.sendPrompt", "sess_mock-created", "Start something new"]]),
-    JSON.stringify(sent2) + " calls=" + JSON.stringify(vscodeCalls));
-  finishTurn();
+  // ---- Session persistence: follow-ups stay in one chat, newSession: true starts a new one ----
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const send = async (args) => {
+    vscodeCalls.length = 0;
+    const res = await call("kiro_send_prompt", args);
+    await sleep(60);
+    const out = toolJson(res);
+    finishTurn?.();
+    return { out, calls: JSON.stringify(vscodeCalls) };
+  };
+  const sendCalls = (id, prompt) => JSON.stringify([["kiroAgent.viewSession", id], ["kiroAgent.focusChatInput", { prompt, submit: true }]]);
+  const createdCalls = (id, prompt) => JSON.stringify([["kiroAgent.sessions.create"], ...JSON.parse(sendCalls(id, prompt))]);
+
+  let t = await send({ prompt: "Follow-up question" });
+  check("S2.13 no sessionId continues the active session (no create)",
+    t.out.accepted === true && t.out.sessionId === newest && t.out.newSession === false && t.calls === sendCalls(newest, "Follow-up question"), JSON.stringify(t));
+  t = await send({ prompt: "Start something new", newSession: true });
+  check("S2.13b newSession: true creates a new session",
+    t.out.accepted === true && t.out.sessionId === "sess_mock-created" && t.out.newSession === true && t.calls === createdCalls("sess_mock-created", "Start something new"), JSON.stringify(t));
+  t = await send({ prompt: "Continue the new thing" });
+  check("S2.13c next prompt without sessionId stays in the new session",
+    t.out.sessionId === "sess_mock-created" && t.out.newSession === false && t.calls === sendCalls("sess_mock-created", "Continue the new thing"), JSON.stringify(t));
+  t = await send({ prompt: "Back to the old chat", sessionId: "sess_older" });
+  check("S2.13d explicit sessionId targets that session and becomes active",
+    t.out.sessionId === "sess_older" && t.calls === sendCalls("sess_older", "Back to the old chat"), JSON.stringify(t));
+  t = await send({ prompt: "And continue there" });
+  check("S2.13e following prompt continues sess_older", t.out.sessionId === "sess_older" && t.calls === sendCalls("sess_older", "And continue there"), JSON.stringify(t));
+  x = await extFetch("/prompt", { method: "POST", body: JSON.stringify({ prompt: "hi", newSession: "yes" }) });
+  check("S2.13f non-boolean newSession -> 400", x.status === 400, "status=" + x.status);
+  await send({ prompt: "Target a vanished chat", sessionId: "sess_gone" });
+  t = await send({ prompt: "Reuse the vanished chat" });
+  const fallbackOk = t.calls === createdCalls("sess_mock-created-2", "Reuse the vanished chat");
+  check("S2.13g reused session that no longer exists -> falls back to a new session", fallbackOk, JSON.stringify(t));
+  t = await send({ prompt: "After the fallback" });
+  check("S2.13h later prompts stay in the fallback session", t.out.sessionId === "sess_mock-created-2", JSON.stringify(t));
+  focusBroken = true;
+  t = await send({ prompt: "Chat input unavailable" });
+  focusBroken = false;
+  check("S2.13i chat input unavailable -> falls back to sessions.sendPrompt",
+    t.calls === JSON.stringify([["kiroAgent.viewSession", "sess_mock-created-2"], ["kiroAgent.focusChatInput", { prompt: "Chat input unavailable", submit: true }], ["kiroAgent.sessions.sendPrompt", "sess_mock-created-2", "Chat input unavailable"]]), JSON.stringify(t));
+  vscodeMock.window.state = { focused: false };
+  t = await send({ prompt: "Window in background" });
+  delete vscodeMock.window.state;
+  check("S2.13j Kiro window not focused -> sends directly instead of leaving text in the chat box",
+    t.calls === JSON.stringify([["kiroAgent.viewSession", "sess_mock-created-2"], ["kiroAgent.sessions.sendPrompt", "sess_mock-created-2", "Window in background"]]), JSON.stringify(t));
 
   // ---- v1 polish: .kiro file tools ----
   console.log("\n-- .kiro file tools --");
