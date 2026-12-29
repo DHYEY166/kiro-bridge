@@ -1,6 +1,9 @@
 // Stateless Streamable HTTP MCP server, bound to 127.0.0.1, Bearer auth on /mcp.
 // Reads Kiro IDE sessions from disk; sends prompts via the local kiro-bridge IDE extension.
 import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import crypto from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -17,6 +20,8 @@ if (TOKEN.length < 16) {
 const PORT = Number(process.env.KIRO_BRIDGE_PORT || 3847);
 const HOST = "127.0.0.1";
 const MAX_BODY = 1024 * 1024;
+// KIRO_BRIDGE_READ_ONLY=1 (set by ./bridge.sh start --read-only) leaves kiro_send_prompt unregistered.
+const READ_ONLY = process.env.KIRO_BRIDGE_READ_ONLY === "1";
 
 const sha = (s) => crypto.createHash("sha256").update(s).digest();
 const TOKEN_HASH = sha(TOKEN);
@@ -54,6 +59,21 @@ function readBody(req) {
 const asText = (obj) => ({ content: [{ type: "text", text: JSON.stringify(obj, null, 2) }] });
 const asError = (obj) => ({ ...asText(obj), isError: true });
 const limitSchema = z.number().int().min(1).max(50).optional().describe("Max items to return, 1-50 (default 10)");
+
+// Append one line per accepted prompt to ~/.kiro-bridge/prompts.log (KIRO_BRIDGE_PROMPT_LOG overrides the path).
+// Never throws: a logging failure must not break the tool call.
+function logPrompt(prompt, sessionId, newSession) {
+  try {
+    const file = process.env.KIRO_BRIDGE_PROMPT_LOG || path.join(os.homedir(), ".kiro-bridge", "prompts.log");
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const firstLine = prompt.split("\n")[0].trim().slice(0, 120);
+    const entry = { time: new Date().toISOString(), sessionId: sessionId ?? null, newSession: newSession === true, prompt: firstLine };
+    fs.appendFileSync(file, JSON.stringify(entry) + "\n", { mode: 0o600 });
+    fs.chmodSync(file, 0o600);
+  } catch (e) {
+    console.error("prompt log write failed:", e.message);
+  }
+}
 
 function buildMcpServer() {
   const mcp = new McpServer({ name: "kiro-bridge", version: "0.1.0" });
@@ -93,7 +113,7 @@ function buildMcpServer() {
       return r.error ? asError({ reachable: false, error: r.error }) : asText({ reachable: true, ...r.body });
     },
   );
-  mcp.registerTool(
+  if (!READ_ONLY) mcp.registerTool(
     "kiro_send_prompt",
     {
       description:
@@ -112,6 +132,7 @@ function buildMcpServer() {
       const r = await idePrompt({ prompt, ...(sessionId ? { sessionId } : {}), ...(newSession ? { newSession: true } : {}) });
       if (r.error) return asError({ accepted: false, error: r.error });
       if (!r.body || r.body.accepted !== true) return asError({ accepted: false, error: "IDE extension did not accept the prompt" });
+      logPrompt(prompt, r.body.sessionId, r.body.newSession);
       return asText({
         accepted: true,
         sessionId: r.body.sessionId,

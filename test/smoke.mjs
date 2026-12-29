@@ -46,16 +46,24 @@ const extPort = await freePort();
 const deadPort = await freePort(); // nothing listens here
 const base = "http://127.0.0.1:" + port;
 
-function startServer(extPortForServer) {
+// Prompt log goes to a temp dir so tests never write to the real ~/.kiro-bridge.
+const logDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "kiro-bridge-log-")));
+const promptLog = path.join(logDir, "prompts.log");
+const readLog = () => (fs.existsSync(promptLog) ? fs.readFileSync(promptLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+
+function startServer(extPortForServer, extraEnv = {}) {
   const child = spawn(process.execPath, ["src/server.mjs"], {
     cwd: root,
     env: {
       ...process.env,
+      KIRO_BRIDGE_READ_ONLY: "0",
+      KIRO_BRIDGE_PROMPT_LOG: promptLog,
       KIRO_BRIDGE_PORT: String(port),
       KIRO_BRIDGE_TOKEN: token,
       KIRO_BRIDGE_EXT_PORT: String(extPortForServer),
       KIRO_BRIDGE_EXT_TOKEN: extToken,
       KIRO_SESSIONS_DIR: sessionsDir,
+      ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -373,6 +381,59 @@ try {
   r = await call("kiro_list_kiro_files", { workspacePath: outside });
   check("P.16 kiro_list_kiro_files rejects unknown temp dir", r.body.result?.isError === true, (r.body.result?.content?.[0]?.text || "").replace(/\s+/g, " "));
 
+  // ---- Read-only mode and prompt log ----
+  console.log("\n-- Read-only mode and prompt log --");
+  let logged = readLog();
+  const last = logged[logged.length - 1] || {};
+  check("L.1 successful kiro_send_prompt calls append to the prompt log", logged.length > 0, "lines=" + logged.length);
+  check("L.2 log line has ISO time, sessionId, newSession, and prompt",
+    !Number.isNaN(Date.parse(last.time)) && /Z$/.test(last.time) && last.sessionId === "sess_mock-created-2" && last.newSession === false && last.prompt === "Window in background",
+    JSON.stringify(last));
+  check("L.3 prompt log is mode 0600", (fs.statSync(promptLog).mode & 0o777) === 0o600, "mode=" + (fs.statSync(promptLog).mode & 0o777).toString(8));
+  const before = logged.length;
+  t = await send({ prompt: "  First line of a long prompt " + "x".repeat(200) + "\nsecond line must not be logged", newSession: true });
+  logged = readLog();
+  const multi = logged[logged.length - 1];
+  check("L.4 log keeps the trimmed first line, capped at 120 chars, with newSession true",
+    t.out.accepted === true && logged.length === before + 1 && multi.sessionId === t.out.sessionId && multi.newSession === true &&
+      multi.prompt.length === 120 && multi.prompt.startsWith("First line of a long prompt xxx") && !multi.prompt.includes("second line"),
+    JSON.stringify(multi));
+  r = await call("kiro_send_prompt", { prompt: "hello", sessionId: "sess_older" });
+  check("L.5 normal mode still sends", r.body.result?.isError !== true && toolJson(r).accepted === true, JSON.stringify(toolJson(r)));
+  finishTurn?.();
+
+  // Log path whose parent is a regular file, so creating or appending the log fails.
+  const blocker = path.join(logDir, "not-a-dir");
+  fs.writeFileSync(blocker, "");
+  await stop(child);
+  child = startServer(extPort, { KIRO_BRIDGE_PROMPT_LOG: path.join(blocker, "prompts.log") });
+  await waitReady();
+  t = await send({ prompt: "Log cannot be written" });
+  check("L.6 log write failure does not break kiro_send_prompt", t.out.accepted === true, JSON.stringify(t.out));
+  check("L.7 log write failure is reported on stderr", child.log.includes("prompt log write failed"), child.log.trim().split("\n").pop());
+
+  await stop(child);
+  child = startServer(extPort, { KIRO_BRIDGE_READ_ONLY: "1" });
+  await waitReady();
+  r = await rpc("tools/list", {});
+  const roNames = (r.body.result?.tools || []).map((x) => x.name);
+  check("R.1 read-only mode: tools/list has the 5 read tools and no kiro_send_prompt",
+    roNames.length === 5 && !roNames.includes("kiro_send_prompt") && ["kiro_list_sessions", "kiro_read_session", "kiro_ide_status", "kiro_list_kiro_files", "kiro_read_kiro_file"].every((n) => roNames.includes(n)),
+    JSON.stringify(roNames));
+  vscodeCalls.length = 0;
+  r = await call("kiro_send_prompt", { prompt: "should not reach Kiro" });
+  await sleep(60);
+  check("R.2 read-only mode: calling kiro_send_prompt fails and nothing reaches the extension",
+    (r.body.error || r.body.result?.isError === true) && vscodeCalls.length === 0, JSON.stringify(r.body));
+  r = await call("kiro_read_session", { sessionId: "sess_older", limit: 5 });
+  check("R.3 read-only mode: read tools still work", r.body.result?.isError !== true && toolJson(r).session?.id === "sess_older");
+
+  await stop(child);
+  child = startServer(extPort);
+  await waitReady();
+  r = await rpc("tools/list", {});
+  check("R.4 normal mode after read-only: kiro_send_prompt is back", (r.body.result?.tools || []).some((x) => x.name === "kiro_send_prompt"));
+
   extension.deactivate();
   await stop(child);
 
@@ -402,6 +463,7 @@ try {
   fs.rmSync(fixtureWs, { recursive: true, force: true });
   fs.rmSync(outside, { recursive: true, force: true });
   fs.rmSync(sessionsDir, { recursive: true, force: true });
+  fs.rmSync(logDir, { recursive: true, force: true });
   fs.rmSync(path.dirname(demoWs), { recursive: true, force: true });
   console.log("server stopped, exit code " + child.exitCode + ", signal " + child.signalCode);
 }
