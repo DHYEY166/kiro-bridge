@@ -8,6 +8,7 @@ STATE_DIR="$HOME/.kiro-bridge"
 TOKEN_FILE="$STATE_DIR/mcp-token"
 SERVER_PID="$STATE_DIR/server.pid"
 NGROK_PID="$STATE_DIR/ngrok.pid"
+MODE_FILE="$STATE_DIR/mode"
 PORT="${KIRO_BRIDGE_PORT:-3847}"
 EXT_PORT="${KIRO_BRIDGE_EXT_PORT:-3848}"
 
@@ -41,6 +42,9 @@ print_status() {
   url="$(get_ngrok_url)"
   echo "server=$srv (127.0.0.1:$PORT)"
   echo "ide_ext=$ext (127.0.0.1:$EXT_PORT)"
+  local mode="full"
+  if [ "$srv" = "up" ] && [ -f "$MODE_FILE" ] && [ "$(cat "$MODE_FILE")" = "read-only" ]; then mode="read-only"; fi
+  echo "mode=$mode"
   if [ -n "$url" ]; then
     echo "ngrok_url=$url"
     echo "mcp_endpoint=${url}/mcp"
@@ -61,7 +65,8 @@ cmd_start() {
   token="$(cat "$TOKEN_FILE")"
 
   if ! lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-    (cd "$BRIDGE_DIR" && KIRO_BRIDGE_TOKEN="$token" KIRO_BRIDGE_PORT="$PORT" nohup node src/server.mjs > "$STATE_DIR/server.log" 2>&1 < /dev/null & echo $! > "$SERVER_PID")
+    echo "$MODE" > "$MODE_FILE"
+    (cd "$BRIDGE_DIR" && KIRO_BRIDGE_TOKEN="$token" KIRO_BRIDGE_PORT="$PORT" KIRO_BRIDGE_READ_ONLY="$READ_ONLY" nohup node src/server.mjs > "$STATE_DIR/server.log" 2>&1 < /dev/null & echo $! > "$SERVER_PID")
     sleep 1
     # bash 3.2 can record the wrong $! for a background job inside ( ); trust the listener pid.
     listener=$(lsof -tnP -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -1)
@@ -99,10 +104,21 @@ cmd_stop() {
   print_status
 }
 
-case "${1:-status}" in
+ACTION="${1:-status}"
+READ_ONLY=0
+MODE="full"
+if [ "${2:-}" = "--read-only" ] && { [ "$ACTION" = "start" ] || [ "$ACTION" = "restart" ]; }; then
+  READ_ONLY=1
+  MODE="read-only"
+elif [ $# -gt 1 ]; then
+  echo "Usage: $0 {start|stop|restart|status} [--read-only]" >&2
+  exit 2
+fi
+
+case "$ACTION" in
   start)   cmd_start ;;
   stop)    cmd_stop ;;
   restart) cmd_stop; cmd_start ;;
   status)  print_status ;;
-  *) echo "Usage: $0 {start|stop|restart|status}" >&2; exit 2 ;;
+  *) echo "Usage: $0 {start|stop|restart|status} [--read-only]" >&2; exit 2 ;;
 esac
